@@ -177,6 +177,7 @@ type h2MuxClientSession struct {
 }
 
 func newH2MuxClient(conn net.Conn) (*h2MuxClientSession, error) {
+	conn = HWrapH2Client(conn) //H
 	session := &h2MuxClientSession{
 		transport: &http2.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
