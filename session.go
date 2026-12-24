@@ -31,18 +31,22 @@ func newClientSession(conn net.Conn, protocol byte) (abstractSession, error) {
 		}
 		return session, nil
 	case ProtocolSmux:
-		client, err := smux.Client(conn, smuxConfig())
+		watched := newHSmux(conn) //H: see h_smux.go
+		client, err := smux.Client(watched, smuxConfig())
 		if err != nil {
 			return nil, err
 		}
-		return &smuxSession{client}, nil
+		return &smuxSession{client, watched}, nil
 	case ProtocolYAMux:
 		checkYAMuxConn(conn)
-		client, err := yamux.Client(conn, yaMuxConfig())
+		config := yaMuxConfig()                                              //H
+		conn, consumed, window := HWrapYamuxClient(conn)                     //H
+		config.MaxStreamWindowSize = max(config.MaxStreamWindowSize, window) //H
+		client, err := yamux.Client(conn, config)                            //H
 		if err != nil {
 			return nil, err
 		}
-		return &yamuxSession{client}, nil
+		return &yamuxSession{client, consumed}, nil
 	case ProtocolRMux:
 		client, err := rmux.Client(conn, rmuxConfig())
 		if err != nil {
@@ -59,18 +63,19 @@ func newServerSession(conn net.Conn, protocol byte) (abstractSession, error) {
 	case ProtocolH2Mux:
 		return newH2MuxServer(conn), nil
 	case ProtocolSmux:
-		client, err := smux.Server(conn, smuxConfig())
+		watched := newHSmux(conn) //H: see h_smux.go
+		client, err := smux.Server(watched, smuxConfig())
 		if err != nil {
 			return nil, err
 		}
-		return &smuxSession{client}, nil
+		return &smuxSession{client, watched}, nil
 	case ProtocolYAMux:
 		checkYAMuxConn(conn)
 		client, err := yamux.Server(conn, yaMuxConfig())
 		if err != nil {
 			return nil, err
 		}
-		return &yamuxSession{client}, nil
+		return &yamuxSession{client, nil}, nil
 	case ProtocolRMux:
 		client, err := rmux.Server(conn, rmuxConfig())
 		if err != nil {
@@ -92,14 +97,23 @@ var _ abstractSession = (*smuxSession)(nil)
 
 type smuxSession struct {
 	*smux.Session
+	watched *hSmux //H
 }
 
 func (s *smuxSession) Open() (net.Conn, error) {
-	return s.OpenStream()
+	stream, err := s.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	return s.watched.stream(stream), nil //H
 }
 
 func (s *smuxSession) Accept() (net.Conn, error) {
-	return s.AcceptStream()
+	stream, err := s.AcceptStream()
+	if err != nil {
+		return nil, err
+	}
+	return s.watched.stream(stream), nil //H
 }
 
 func (s *smuxSession) CanTakeNewRequest() bool {
@@ -108,6 +122,7 @@ func (s *smuxSession) CanTakeNewRequest() bool {
 
 type yamuxSession struct {
 	*yamux.Session
+	consumed func(id uint32, n int) //H: see HWrapYamuxClient, or nil
 }
 
 func (y *yamuxSession) CanTakeNewRequest() bool {
@@ -118,6 +133,7 @@ type yamuxWrapStream struct {
 	*yamux.Stream
 	closeOnce sync.Once
 	onClose   func()
+	consumed  func(id uint32, n int) //H
 }
 
 func (w *yamuxWrapStream) Close() error {
@@ -130,6 +146,9 @@ func (w *yamuxWrapStream) Close() error {
 
 func (w *yamuxWrapStream) Read(p []byte) (n int, err error) {
 	n, err = w.Stream.Read(p)
+	if n > 0 && w.consumed != nil { //H
+		w.consumed(w.StreamID(), n) //H
+	} //H
 	return n, wrapError(err)
 }
 
@@ -151,6 +170,7 @@ func (w *yamuxWrapStream) Upstream() any {
 func smuxConfig() *smux.Config {
 	config := smux.DefaultConfig()
 	config.KeepAliveDisabled = true
+	config.MaxReceiveBuffer = hSmuxBuffer(config.MaxReceiveBuffer) //H: see h_smux.go
 	return config
 }
 

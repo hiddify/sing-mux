@@ -179,7 +179,7 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 		c.releaseStream(session, keepSession)
 	}
 	if yamuxStream, ok := stream.(*yamux.Stream); ok {
-		return &yamuxWrapStream{Stream: yamuxStream, onClose: onClose}, nil
+		return &yamuxWrapStream{Stream: yamuxStream, onClose: onClose, consumed: session.hConsumed()}, nil //H
 	}
 	if c.protocol == ProtocolH2Mux || c.protocol == ProtocolRMux {
 		wrapped := newWrapStreamCloseWrite(stream)
