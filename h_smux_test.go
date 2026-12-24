@@ -82,6 +82,28 @@ func TestH_SmuxPausedAppDoesNotStopTheOthers(t *testing.T) {
 	}
 }
 
+// Several paused apps cost the others one wait, not one after another: those left fill the session again at once.
+func TestH_SmuxManyPausedAppsAreOneWait(t *testing.T) {
+	client, server := hSmuxPair(t)
+	watched := client.(*smuxSession).watched
+	watched.access.Lock()
+	watched.timeout = time.Second
+	watched.access.Unlock()
+	for range 8 {
+		defer hSmuxDownload(t, client, server).Close()
+	}
+	reading := hSmuxDownload(t, client, server)
+	defer reading.Close()
+	reading.SetReadDeadline(time.Now().Add(20 * time.Second))
+	started := time.Now()
+	if _, err := io.CopyN(io.Discard, reading, 32<<20); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 3*time.Second {
+		t.Fatal("the others waited again for each paused app: ", took)
+	}
+}
+
 // A pause that holds up nobody ends nothing, also when the session is full.
 func TestH_SmuxPauseAloneIsFine(t *testing.T) {
 	client, server := hSmuxPair(t)
