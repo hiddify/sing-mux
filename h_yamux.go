@@ -2,6 +2,7 @@ package mux
 
 import (
 	"math"
+	"net"
 	"runtime/debug"
 
 	"github.com/hashicorp/yamux"
@@ -35,4 +36,11 @@ var hLowMemory = func() bool {
 // without changing it.
 var hMemoryLimited = func() bool {
 	return debug.SetMemoryLimit(-1) < math.MaxInt64
+}
+
+// HWrapYamuxClient wraps the connection of every yamux client session, and returns whom to tell what is
+// read of its streams and the window yamux is to count with. sing-box sets it, before any connection is
+// made. It is asked once per session; without a consumed the session stays as it is.
+var HWrapYamuxClient = func(conn net.Conn) (wrapped net.Conn, consumed func(id uint32, n int), window uint32) {
+	return conn, nil, 0
 }
