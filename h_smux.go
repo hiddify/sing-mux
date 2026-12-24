@@ -1,10 +1,17 @@
 package mux
 
 import (
+	"encoding/binary"
 	"net"
+	"runtime"
+	"slices"
 	"sync"
 	"time"
+	"weak"
 
+	"github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/smux"
 )
 
@@ -25,26 +32,43 @@ func hSmuxBuffer(ordinary int) int {
 // hSmux keeps one app that stopped reading (a paused video) from stopping the others of its session.
 //
 // smux's first protocol has no window per stream: the session reads on until hSmuxBuffer in all waits for their
-// readers, and then nothing more, for nobody. So when it could not go on for hStallTimeout while others wait
-// for data, the streams nobody reads are ended.
+// readers, and then nothing more, for nobody. So when it could not go on for hStallTimeout and that holds
+// another stream up, the streams that fill it are ended.
 type hSmux struct {
 	net.Conn // the session's
 
 	timeout time.Duration // hStallTimeout
+
+	// of Read, which the session's receive loop alone calls
+	header   [hSmuxHeader]byte
+	have     int // how much of header is read
+	incoming int // how much of the frame's data is to come
 
 	access  sync.Mutex
 	reading bool      // the session waits for the network, not for an app
 	since   time.Time // when it last stopped to
 	timer   *time.Timer
 	armed   bool
-	streams map[*hSmuxStream]struct{}
+	streams map[uint32]*hSmuxState
 }
+
+// hSmuxHeader is version, command, length (2) and stream (4) of a frame.
+const (
+	hSmuxHeader = 8
+	hSmuxSYN    = 0
+	hSmuxPSH    = 2
+)
 
 func newHSmux(conn net.Conn) *hSmux {
-	return &hSmux{Conn: conn, timeout: hStallTimeout, reading: true, streams: make(map[*hSmuxStream]struct{})}
+	return &hSmux{Conn: conn, timeout: hStallTimeout, reading: true, streams: make(map[uint32]*hSmuxState)}
 }
 
-// Read is called by the session's receive loop alone, whenever it has room for more.
+// CreateVectorisedWriter lets the session write several frames at once, where conn can.
+func (c *hSmux) CreateVectorisedWriter() (N.VectorisedWriter, bool) {
+	return bufio.CreateVectorisedWriter(c.Conn)
+}
+
+// Read is called whenever the session has room for more.
 func (c *hSmux) Read(p []byte) (int, error) {
 	c.access.Lock()
 	c.reading = true
@@ -52,6 +76,7 @@ func (c *hSmux) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.access.Lock()
 	defer c.access.Unlock()
+	c.scan(p[:n])
 	if err != nil {
 		return n, err // the session ends
 	}
@@ -65,6 +90,34 @@ func (c *hSmux) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// scan counts what comes for each stream.
+func (c *hSmux) scan(p []byte) {
+	for len(p) > 0 {
+		if c.incoming > 0 {
+			n := min(c.incoming, len(p))
+			c.incoming -= n
+			p = p[n:]
+			continue
+		}
+		n := copy(c.header[c.have:], p)
+		c.have += n
+		p = p[n:]
+		if c.have < len(c.header) {
+			return
+		}
+		c.have = 0
+		c.incoming = int(binary.LittleEndian.Uint16(c.header[2:]))
+		id := binary.LittleEndian.Uint32(c.header[4:])
+		switch s := c.streams[id]; {
+		case c.header[1] == hSmuxSYN && s == nil:
+			c.streams[id] = newHSmuxState()
+		case c.header[1] == hSmuxPSH && s != nil: // else it was closed, and the session drops the data
+			s.waits += c.incoming
+			s.active, s.asked = time.Now(), false
+		}
+	}
 }
 
 // check runs once hStallTimeout after data came, not while the session is quiet.
@@ -81,59 +134,122 @@ func (c *hSmux) check() {
 		c.access.Unlock()
 		return
 	}
-	var stalled []*hSmuxStream
-	waiting := false
-	for s := range c.streams {
-		if s.reading {
-			waiting = true
-		} else if now.Sub(s.since) >= c.timeout {
+	var stalled []*hSmuxState
+	held, all := false, 0
+	for _, s := range c.streams {
+		all += s.waits
+		if s.isHeld(c, now) {
+			held = true
+		} else if !s.reading && s.waits > 0 && now.Sub(s.since) >= c.timeout {
 			stalled = append(stalled, s)
 		}
 	}
-	if !waiting {
-		stalled = nil // it holds up nobody
+	var streams []*smux.Stream
+	if held {
+		// half of what waits is enough for the session to go on
+		slices.SortFunc(stalled, func(a, b *hSmuxState) int { return b.waits - a.waits })
+		for free := 0; free < all/2 && len(stalled) > 0; stalled = stalled[1:] {
+			s := stalled[0]
+			free += s.waits
+			if stream := s.stream.Value(); stream != nil {
+				s.ended = true
+				streams = append(streams, stream)
+			}
+		}
 	}
 	// once no stream is left there is nothing to wait for, and the next Read arms it again
-	if c.armed = len(c.streams) > len(stalled); c.armed {
-		c.timer.Reset(c.timeout)
+	if c.armed = len(c.streams) > len(streams); c.armed {
+		c.timer.Reset(c.timeout / 2)
 	}
 	c.access.Unlock()
-	for _, s := range stalled {
-		s.Close()
+	for _, stream := range streams {
+		c.forget(stream.ID())
+		stream.Close()
 	}
+}
+
+func (c *hSmux) forget(id uint32) {
+	c.access.Lock()
+	delete(c.streams, id)
+	c.access.Unlock()
+}
+
+// hSmuxState is what the session knows of a stream. All of it is under the session's access.
+type hSmuxState struct {
+	stream  weak.Pointer[smux.Stream] // a stream that is dropped without Close ends by itself
+	waits   int                       // what came and was not read
+	reading bool                      // the app waits for data
+	since   time.Time                 // when it last got some
+	active  time.Time                 // when data last came, or the app first wrote some after that
+	asked   bool                      // it wrote some since
+	ended   bool                      // by check
+}
+
+func newHSmuxState() *hSmuxState {
+	now := time.Now()
+	return &hSmuxState{since: now, active: now}
+}
+
+// isHeld says whether the stream most likely has no data because its session stands still. What the other side
+// has for it nobody knows, and many wait for hours with nothing to come (an idle keep-alive, a push
+// connection). So it must have been active shortly before the session stopped, or later.
+func (s *hSmuxState) isHeld(c *hSmux, now time.Time) bool {
+	if !s.reading || s.waits > 0 || s.active.Before(c.since.Add(-c.timeout)) {
+		return false
+	}
+	return now.Sub(s.active) >= c.timeout
 }
 
 // stream follows who reads.
 func (c *hSmux) stream(stream *smux.Stream) net.Conn {
-	s := &hSmuxStream{Conn: stream, session: c, since: time.Now()}
 	c.access.Lock()
-	c.streams[s] = struct{}{}
-	c.access.Unlock()
+	defer c.access.Unlock()
+	state := c.streams[stream.ID()]
+	if state == nil {
+		state = newHSmuxState()
+		c.streams[stream.ID()] = state
+	}
+	state.stream = weak.Make(stream)
+	s := &hSmuxStream{Conn: stream, stream: stream, session: c, state: state}
+	runtime.AddCleanup(s, c.forget, stream.ID())
 	return s
 }
 
 type hSmuxStream struct {
-	net.Conn
-	session *hSmux
-	reading bool      // it waits for data; under the session's access, as since
-	since   time.Time // when it last got some
+	net.Conn // stream
+	stream   *smux.Stream
+	session  *hSmux
+	state    *hSmuxState
 }
+
+// errHStalled is not the end of the stream: data was lost.
+var errHStalled = E.New("the stream was not read, and its session needed the memory for others")
 
 func (s *hSmuxStream) Read(p []byte) (int, error) {
-	s.mark(true)
-	defer s.mark(false)
-	return s.Conn.Read(p)
+	s.session.access.Lock()
+	s.state.reading = true
+	s.session.access.Unlock()
+	n, err := s.stream.Read(p)
+	s.session.access.Lock()
+	defer s.session.access.Unlock()
+	s.state.reading, s.state.since = false, time.Now()
+	s.state.waits = max(0, s.state.waits-n)
+	if err != nil && s.state.ended {
+		err = errHStalled
+	}
+	return n, err
 }
 
-func (s *hSmuxStream) mark(reading bool) {
+func (s *hSmuxStream) Write(p []byte) (int, error) {
 	s.session.access.Lock()
-	s.reading, s.since = reading, time.Now()
+	if !s.state.asked {
+		s.state.asked, s.state.active = true, time.Now()
+	}
 	s.session.access.Unlock()
+	return s.stream.Write(p)
 }
 
 func (s *hSmuxStream) Close() error {
-	s.session.access.Lock()
-	delete(s.session.streams, s)
-	s.session.access.Unlock()
-	return s.Conn.Close()
+	s.session.forget(s.stream.ID())
+	return s.stream.Close()
 }
