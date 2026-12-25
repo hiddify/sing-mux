@@ -40,6 +40,7 @@ type hSmux struct {
 	net.Conn // the session's
 
 	timeout time.Duration // hStallTimeout
+	silence *HSilence     // of a client, see h_silence.go
 
 	// of Read, which the session's receive loop alone calls
 	header   [hSmuxHeader]byte
@@ -77,6 +78,9 @@ func (c *hSmux) Read(p []byte) (int, error) {
 	c.reading = true
 	c.access.Unlock()
 	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.silence.Heard()
+	}
 	c.access.Lock()
 	defer c.access.Unlock()
 	c.scan(p[:n])
@@ -183,8 +187,12 @@ func (c *hSmux) check() {
 
 func (c *hSmux) forget(id uint32) {
 	c.access.Lock()
+	state := c.streams[id]
 	delete(c.streams, id)
 	c.access.Unlock()
+	if state != nil {
+		state.watched.Close()
+	}
 }
 
 // hSmuxState is what the session knows of a stream. All of it is under the session's access.
@@ -196,6 +204,7 @@ type hSmuxState struct {
 	active  time.Time                 // when data last came, or the app first wrote some after that
 	asked   bool                      // it wrote some since
 	ended   bool                      // by check
+	watched *HSilenceStream
 }
 
 func newHSmuxState() *hSmuxState {
@@ -223,6 +232,9 @@ func (c *hSmux) stream(stream *smux.Stream) net.Conn {
 		c.streams[stream.ID()] = state
 	}
 	state.stream = weak.Make(stream)
+	if state.watched == nil {
+		state.watched = c.silence.Open()
+	}
 	s := &hSmuxStream{Conn: stream, stream: stream, session: c, state: state}
 	runtime.AddCleanup(s, c.forget, stream.ID())
 	return s
@@ -259,6 +271,7 @@ func (s *hSmuxStream) Write(p []byte) (int, error) {
 		s.state.asked, s.state.active = true, time.Now()
 	}
 	s.session.access.Unlock()
+	s.state.watched.Asked()
 	return s.stream.Write(p)
 }
 

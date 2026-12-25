@@ -190,6 +190,15 @@ func (c *Client) offer(ctx context.Context) (*clientSession, error) {
 			element = nextElement
 			continue
 		}
+		if session := element.Value; session.silent() { //H: see h_silence.go
+			element = element.Next()                          //H
+			if session.streams == 0 && session.waiters == 0 { //H
+				c.connections.Remove(session.element) //H
+				session.element = nil                 //H
+				go session.Close()                    //H
+			} //H
+			continue //H
+		} //H
 		sessions = append(sessions, element.Value)
 		element = element.Next()
 	}

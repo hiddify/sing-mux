@@ -30,7 +30,8 @@ func newClientSession(conn net.Conn, protocol byte) (abstractSession, error) {
 		}
 		return session, nil
 	case ProtocolSmux:
-		watched := newHSmux(conn) //H: see h_smux.go
+		watched := newHSmux(conn)       //H: see h_smux.go
+		watched.silence = NewHSilence() //H
 		client, err := smux.Client(watched, smuxConfig())
 		if err != nil {
 			return nil, err
@@ -47,11 +48,12 @@ func newClientSession(conn net.Conn, protocol byte) (abstractSession, error) {
 		}
 		return &yamuxSession{client, consumed}, nil
 	case ProtocolRMux:
-		client, err := rmux.Client(conn, rmuxConfig())
+		silence := NewHSilence()                                               //H
+		client, err := rmux.Client(&hSilenceConn{conn, silence}, rmuxConfig()) //H
 		if err != nil {
 			return nil, err
 		}
-		return &rmuxSession{client}, nil
+		return &rmuxSession{client, silence}, nil //H
 	default:
 		return nil, E.New("unexpected protocol ", protocol)
 	}
@@ -80,7 +82,7 @@ func newServerSession(conn net.Conn, protocol byte) (abstractSession, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &rmuxSession{client}, nil
+		return &rmuxSession{client, nil}, nil //H
 	default:
 		return nil, E.New("unexpected protocol ", protocol)
 	}
@@ -98,6 +100,8 @@ type smuxSession struct {
 	*smux.Session
 	watched *hSmux //H
 }
+
+func (s *smuxSession) silent() bool { return s.watched.silence.Silent() } //H
 
 func (s *smuxSession) Open() (net.Conn, error) {
 	stream, err := s.OpenStream()
@@ -190,10 +194,17 @@ var _ abstractSession = (*rmuxSession)(nil)
 
 type rmuxSession struct {
 	*rmux.Session
+	silence *HSilence //H: see h_silence.go, nil on a server
 }
 
+func (s *rmuxSession) silent() bool { return s.silence.Silent() } //H
+
 func (s *rmuxSession) Open() (net.Conn, error) {
-	return s.OpenStream()
+	stream, err := s.OpenStream() //H
+	if err != nil {               //H
+		return nil, err //H
+	} //H
+	return &hRmuxStream{stream, s.silence.Open()}, nil //H
 }
 
 func (s *rmuxSession) Accept() (net.Conn, error) {
