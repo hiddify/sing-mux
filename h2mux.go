@@ -43,6 +43,7 @@ func newH2MuxServer(conn net.Conn) *h2MuxServerSession {
 			MaxReadFrameSize:             buf.BufferSize,
 			MaxConcurrentStreams:         1024,
 			MaxUploadBufferPerConnection: 16 << 20,
+			MaxUploadBufferPerStream:     hH2UploadWindow(), //H
 		},
 	}
 	go func() {
