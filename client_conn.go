@@ -41,6 +41,7 @@ type clientConn struct {
 	destination    M.Socksaddr
 	requestWritten bool
 	responseRead   bool
+	early          hEarly //H
 }
 
 func (c *clientConn) NeedHandshake() bool {
@@ -71,6 +72,9 @@ func (c *clientConn) Read(b []byte) (n int, err error) {
 
 func (c *clientConn) Write(b []byte) (n int, err error) {
 	if c.requestWritten {
+		if err = c.early.wait(); err != nil { //H
+			return 0, err //H
+		} //H
 		return c.Conn.Write(b)
 	}
 	request := StreamRequest{
@@ -83,6 +87,11 @@ func (c *clientConn) Write(b []byte) (n int, err error) {
 	if err != nil {
 		return
 	}
+	if len(b) == 0 { //H: see h_early.go
+		c.requestWritten = true                                      //H
+		c.early.send(c.Conn, append([]byte(nil), buffer.Bytes()...)) //H
+		return 0, nil                                                //H
+	} //H
 	buffer.Write(b)
 	_, err = c.Conn.Write(buffer.Bytes())
 	if err != nil {
@@ -105,7 +114,7 @@ func (c *clientConn) ReaderReplaceable() bool {
 }
 
 func (c *clientConn) WriterReplaceable() bool {
-	return c.requestWritten
+	return c.requestWritten && c.early.sent() //H
 }
 
 func (c *clientConn) NeedAdditionalReadDeadline() bool {

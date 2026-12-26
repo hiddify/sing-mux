@@ -16,6 +16,7 @@ import (
 type serverConn struct {
 	N.ExtendedConn
 	responseWritten bool
+	early           hEarly //H
 }
 
 func (c *serverConn) NeedHandshake() bool {
@@ -36,8 +37,16 @@ func (c *serverConn) HandshakeFailure(err error) error {
 
 func (c *serverConn) Write(b []byte) (n int, err error) {
 	if c.responseWritten {
+		if err = c.early.wait(); err != nil { //H
+			return 0, err //H
+		} //H
 		return c.ExtendedConn.Write(b)
 	}
+	if len(b) == 0 { //H: see h_early.go
+		c.responseWritten = true                            //H
+		c.early.send(c.ExtendedConn, []byte{statusSuccess}) //H
+		return 0, nil                                       //H
+	} //H
 	buffer := buf.NewSize(1 + len(b))
 	defer buffer.Release()
 	common.Must(
@@ -54,6 +63,10 @@ func (c *serverConn) Write(b []byte) (n int, err error) {
 
 func (c *serverConn) WriteBuffer(buffer *buf.Buffer) error {
 	if c.responseWritten {
+		if err := c.early.wait(); err != nil { //H
+			buffer.Release() //H
+			return err       //H
+		} //H
 		return c.ExtendedConn.WriteBuffer(buffer)
 	}
 	buffer.ExtendHeader(1)[0] = statusSuccess
