@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-mux/internal/rmux" //H
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/shtorm-7/rmux"
 )
 
 // HSilenceTimeout is how long a stream may wait for anything to come over its connection, after it sent

@@ -95,13 +95,21 @@ func (s *Stream) Close() error {
 	if !once {
 		return io.ErrClosedPipe
 	}
+	var halfClosed = true //H
 	s.writeClosedOnce.Do(func() {
 		close(s.chWriteClosed)
+		halfClosed = false //H
 	})
 	f := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
 	timer := getTimer(openCloseTimeout)
 	defer putTimer(timer)
 	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA)
+	//H: One FIN says that no more is sent, a second one that nothing is read either. CloseWrite and then Close
+	//H: sent two all along, but nobody looked at the second: the peer went on sending a download that the app had
+	//H: closed, to its end, and it was thrown away here.
+	if err == nil && !halfClosed && !s.finished() { //H
+		_, err = s.sess.writeFrameInternal(f, timer.C, CLSDATA) //H
+	} //H
 	s.sess.streamClosed(s.id)
 	return err
 }
@@ -209,10 +217,28 @@ func (s *Stream) wakeupWriter() {
 }
 
 func (s *Stream) fin() {
+	var first bool //H
 	s.finEventOnce.Do(func() {
 		close(s.chFinEvent)
+		first = true //H
 	})
+	if !first { //H: the peer closed the stream, see Close
+		s.writeClosedOnce.Do(func() { //H
+			close(s.chWriteClosed) //H
+		}) //H
+		return //H: what it sent before may still be read
+	} //H
 	s.tryHalfCloseCleanup()
+}
+
+// finished tells whether the peer sent its FIN. //H
+func (s *Stream) finished() bool {
+	select {
+	case <-s.chFinEvent:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Stream) sessionClose() { s.dieOnce.Do(func() { close(s.die) }) }

@@ -5,9 +5,9 @@ import (
 	"net"
 	"reflect"
 
+	"github.com/sagernet/sing-mux/internal/rmux" //H
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/smux"
-	"github.com/shtorm-7/rmux"
 
 	"github.com/hashicorp/yamux"
 )
